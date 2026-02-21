@@ -1,0 +1,1006 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AI 中醫諮詢師 - Silver TCM Voice App</title>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Custom Scrollbar Style -->
+    <style>
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 8px; 
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: #f1f1f1;
+            border-radius: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background: #cbd5e1; 
+            border-radius: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+            background: #94a3b8;
+        }
+        input {
+            font-size: 16px !important;
+        }
+    </style>
+</head>
+<body class="bg-gray-200">
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef } = React;
+
+        // --- iOS Audio Fix Constants ---
+        // 一段極短的無聲 MP3，用來「佔領」iOS 的音訊通道
+        const SILENT_AUDIO = "data:audio/mp3;base64,SUQzBAAAAAAAI1RTU0UAAAAPAAADTGF2ZjU4Ljc2LjEwMAAAAAAAAAAAAAAA//OEAAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAEAAABIADAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD//////////////////////////////////////////////////////////////////wAAAP//OEAAAAAAAAAAAAAAAAAAAAAAAMqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq//OEAAAAAAAAAAAAAAAAAAAAAAASW5mbwAAAA8AAAAEAAABIADAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD//////////////////////////////////////////////////////////////////wAAAP//OEAAAAAAAAAAAAAAAAAAAAAAAMqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq";
+
+        // --- Helper: Base64 to Blob (for Cloud TTS) ---
+        function base64ToBlob(base64, type = "audio/wav") {
+            const binaryString = window.atob(base64);
+            const len = binaryString.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return new Blob([bytes], { type: type });
+        }
+
+        // --- Helper: Add WAV Header (PCM -> WAV) ---
+        // 將 Gemini 的 Raw PCM 轉成瀏覽器可播放的 WAV
+        function pcmToWavBlob(pcmBase64, sampleRate = 24000) {
+            const pcmData = base64ToArrayBuffer(pcmBase64);
+            const numChannels = 1;
+            const bitsPerSample = 16;
+            const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+            const blockAlign = (numChannels * bitsPerSample) / 8;
+            const dataSize = pcmData.byteLength;
+            
+            const buffer = new ArrayBuffer(44 + dataSize);
+            const view = new DataView(buffer);
+
+            const writeString = (view, offset, string) => {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            };
+
+            writeString(view, 0, 'RIFF');
+            view.setUint32(4, 36 + dataSize, true);
+            writeString(view, 8, 'WAVE');
+            writeString(view, 12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); 
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, byteRate, true);
+            view.setUint16(32, blockAlign, true);
+            view.setUint16(34, bitsPerSample, true);
+            writeString(view, 36, 'data');
+            view.setUint32(40, dataSize, true);
+
+            const pcmBytes = new Uint8Array(pcmData);
+            const wavBytes = new Uint8Array(buffer, 44);
+            wavBytes.set(pcmBytes);
+
+            return new Blob([buffer], { type: 'audio/wav' });
+        }
+
+        function base64ToArrayBuffer(base64) {
+            const cleanBase64 = base64.replace(/[\r\n]+/g, '');
+            const binaryString = window.atob(cleanBase64);
+            const len = binaryString.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            return bytes.buffer;
+        }
+
+        // --- Icon Components ---
+        const IconBase = ({ children, size = 24, className = "" }) => (
+            <svg xmlns="http://www.w3.org/2000/svg" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
+                {children}
+            </svg>
+        );
+
+        const Mic = (props) => <IconBase {...props}><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></IconBase>;
+        const Volume2 = (props) => <IconBase {...props}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></IconBase>;
+        const Globe = (props) => <IconBase {...props}><circle cx="12" cy="12" r="10"/><line x1="2" x2="22" y1="12" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></IconBase>;
+        const Activity = (props) => <IconBase {...props}><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></IconBase>;
+        const HeartPulse = (props) => <IconBase {...props}><path d="M19 14c1.49-1.28 3.6-2.34 4.66-2.76l.16-.06a1 1 0 0 0 0-1.87l-.17-.06c-1.06-.42-3.17-1.48-4.66-2.76a6 6 0 1 0-7.96 7.51"/><path d="M2 12h5l2 5 2-9 2 5h2"/></IconBase>;
+        const Sparkles = (props) => <IconBase {...props}><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></IconBase>;
+        const AlertCircle = (props) => <IconBase {...props}><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></IconBase>;
+        const Cpu = (props) => <IconBase {...props}><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></IconBase>;
+        const Settings = (props) => <IconBase {...props}><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.47a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></IconBase>;
+        const X = (props) => <IconBase {...props}><path d="M18 6 6 18"/><path d="m6 6 12 12"/></IconBase>;
+        const Wifi = (props) => <IconBase {...props}><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></IconBase>;
+        const WifiOff = (props) => <IconBase {...props}><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></IconBase>;
+        const ChevronDown = (props) => <IconBase {...props}><path d="m6 9 6 6 6-6"/></IconBase>;
+        const KeyRound = (props) => <IconBase {...props}><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></IconBase>;
+        const FileText = (props) => <IconBase {...props}><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/><line x1="10" x2="8" y1="9" y2="9"/></IconBase>;
+        const Utensils = (props) => <IconBase {...props}><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2v0a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></IconBase>;
+        const Moon = (props) => <IconBase {...props}><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></IconBase>;
+        const ExternalLink = (props) => <IconBase {...props}><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" x2="21" y1="14" y2="3"/></IconBase>;
+        const Keyboard = (props) => <IconBase {...props}><rect x="2" y="4" width="20" height="16" rx="2" ry="2"/><path d="M6 8h.001"/><path d="M10 8h.001"/><path d="M14 8h.001"/><path d="M18 8h.001"/><path d="M6 12h.001"/><path d="M10 12h.001"/><path d="M14 12h.001"/><path d="M18 12h.001"/><path d="M7 16h10"/></IconBase>;
+        const Send = (props) => <IconBase {...props}><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></IconBase>;
+        const Loader = (props) => <IconBase {...props}><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></IconBase>;
+
+        // --- 多語言設定 ---
+        const LANGUAGES = {
+            'zh-TW': { name: '國語 (Mandarin)', label: '國語', code: 'zh-TW', voiceCode: 'zh-TW' },
+            'en-US': { name: 'English', label: 'English', code: 'en-US', voiceCode: 'en-US' },
+            'ja-JP': { name: '日本語 (Japanese)', label: '日本語', code: 'ja-JP', voiceCode: 'ja-JP' }
+        };
+
+        // --- Gemini LLM API (文字生成) ---
+        const callGeminiAPI = async (userText, langCode, apiKey) => {
+            if (!apiKey) throw new Error("MISSING_API_KEY");
+            const langName = LANGUAGES[langCode].name;
+            
+            const systemInstruction = `
+                你是一位名叫「AI 中醫諮詢師」的資深中醫專家，正在進行真實的語音諮詢服務。
+                請遵守以下原則：
+                1. **角色設定**：形象專業、沉穩、極具耐心。
+                2. **語言模式**：當前使用者語言設定為：**${langName}**。請用該語言回應。
+                3. **內容深度**：根據描述運用中醫辨證論治分析，推薦藥材或穴位。
+                4. **回答長度**：控制在 **100-150 字** 左右，適合語音朗讀。
+                5. **嚴格安全界線**：若症狀嚴重，強烈建議就醫。
+                6. **話題限制**：若話題與健康無關，請禮貌拒絕。
+                使用者說：
+            `;
+
+            try {
+                const response = await fetch(
+                    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=${apiKey}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            contents: [{ parts: [{ text: `(使用者用${langName}說)：${userText}` }] }],
+                            systemInstruction: { parts: [{ text: systemInstruction }] },
+                            generationConfig: { temperature: 0.7, maxOutputTokens: 2000 }, 
+                            safetySettings: [
+                                { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_ONLY_HIGH" },
+                                { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_ONLY_HIGH" },
+                                { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_ONLY_HIGH" },
+                                { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_ONLY_HIGH" },
+                            ]
+                        }),
+                    }
+                );
+
+                if (!response.ok) {
+                    const errorData = await response.json();
+                    throw new Error(errorData.error?.message || "API_Connection_Failed");
+                }
+
+                const data = await response.json();
+                if (data.candidates && data.candidates.length > 0) {
+                    const candidate = data.candidates[0];
+                    if (candidate.finishReason === "SAFETY") return "AI諮詢師評估這個話題涉及敏感內容，為了您的安全，建議直接諮詢實體醫療機構。";
+                    if (candidate.finishReason === "MAX_TOKENS") {
+                        if (candidate.content && candidate.content.parts && candidate.content.parts.length > 0) {
+                            return candidate.content.parts[0].text + "...(回答太長被切斷)";
+                        }
+                    }
+                    if (candidate.content?.parts?.[0]?.text) return candidate.content.parts[0].text;
+                }
+                throw new Error("NO_CONTENT");
+            } catch (e) {
+                throw e;
+            }
+        };
+
+        // --- Gemini TTS API (雲端語音生成) ---
+        const generateSpeechAPI = async (text, langCode, apiKey) => {
+            if (!apiKey) throw new Error("MISSING_API_KEY");
+            const voiceName = "Fenrir"; 
+
+            try {
+                const response = await fetch(
+                    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            contents: [{ parts: [{ text: text }] }],
+                            generationConfig: {
+                                responseModalities: ["AUDIO"],
+                                speechConfig: {
+                                    voiceConfig: {
+                                        prebuiltVoiceConfig: {
+                                            voiceName: voiceName
+                                        }
+                                    }
+                                }
+                            }
+                        }),
+                    }
+                );
+
+                if (!response.ok) throw new Error("TTS_API_FAILED");
+
+                const data = await response.json();
+                const audioContent = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+                
+                if (!audioContent) throw new Error("NO_AUDIO_CONTENT");
+                
+                return pcmToWavBlob(audioContent); // 直接轉成 WAV Blob
+
+            } catch (e) {
+                console.warn("TTS API Error:", e);
+                return null;
+            }
+        };
+
+        // --- 生成養生處方籤 API ---
+        const generateHealthCardAPI = async (chatHistory, langCode, apiKey) => {
+            if (!apiKey) throw new Error("MISSING_API_KEY");
+            const langName = LANGUAGES[langCode].name;
+
+            const historyText = chatHistory.map(msg => `${msg.role}: ${msg.text}`).join("\n");
+
+            const systemInstruction = `
+                你是一位中醫養生顧問。請根據以下的「醫病對話紀錄」，總結出一份「養生處方籤」。
+                JSON 結構如下：
+                {
+                    "syndrome": "一句話診斷",
+                    "recipe_name": "推薦食療菜名",
+                    "ingredients": "所需食材",
+                    "steps": "簡易做法",
+                    "lifestyle_tip": "生活叮嚀"
+                }
+                請使用 **${langName}** 填寫。
+            `;
+
+            try {
+                const response = await fetch(
+                    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent?key=${apiKey}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            contents: [{ parts: [{ text: `對話紀錄：\n${historyText}` }] }],
+                            systemInstruction: { parts: [{ text: systemInstruction }] },
+                            generationConfig: { temperature: 0.5, maxOutputTokens: 1000, responseMimeType: "application/json" }, 
+                        }),
+                    }
+                );
+
+                const data = await response.json();
+                const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (!text) throw new Error("No summary generated");
+                
+                const cleanText = text.replace(/```json/g, '').replace(/```/g, '').trim();
+                return JSON.parse(cleanText);
+
+            } catch (e) {
+                console.error("Health Card Gen Error:", e);
+                throw e;
+            }
+        };
+
+        // --- Header 元件 ---
+        const Header = ({ onOpenSettings, isOnline, currentLang, onChangeLang }) => {
+            const [isLangOpen, setIsLangOpen] = useState(false);
+
+            return (
+                <header className="bg-emerald-800 text-white p-4 shadow-lg flex justify-between items-center sticky top-0 z-20">
+                    <div className="flex items-center gap-2">
+                        <HeartPulse className="w-8 h-8 text-emerald-200" />
+                        <div>
+                            <h1 className="text-xl font-bold tracking-wider">AI 中醫諮詢師</h1>
+                            <div className={`flex items-center gap-1 text-xs ${isOnline ? 'text-green-300' : 'text-red-300'}`}>
+                                {isOnline ? <Wifi size={12}/> : <WifiOff size={12}/>}
+                                {isOnline ? "連線中" : "未連線"}
+                            </div>
+                        </div>
+                    </div>
+                    <div className="flex gap-2">
+                        <div className="relative">
+                            <button 
+                                onClick={() => setIsLangOpen(!isLangOpen)}
+                                className="p-2 bg-emerald-700 rounded-full hover:bg-emerald-600 transition-colors flex items-center gap-1"
+                            >
+                                <Globe size={24} />
+                                <ChevronDown size={16} />
+                            </button>
+
+                            {isLangOpen && (
+                                <React.Fragment>
+                                    <div className="fixed inset-0 z-10" onClick={() => setIsLangOpen(false)}></div>
+                                    <div className="absolute top-full right-0 mt-2 w-48 bg-white rounded-xl shadow-xl border border-stone-200 overflow-hidden z-20 animate-in fade-in zoom-in-95 duration-100 text-stone-800">
+                                        {Object.values(LANGUAGES).map((lang) => (
+                                            <button
+                                                key={lang.code}
+                                                onClick={() => {
+                                                    onChangeLang(lang.code);
+                                                    setIsLangOpen(false);
+                                                }}
+                                                className={`w-full text-left px-4 py-4 hover:bg-emerald-50 transition-colors flex items-center justify-between text-lg ${currentLang === lang.code ? 'bg-emerald-50 text-emerald-700 font-bold' : 'text-stone-600'}`}
+                                            >
+                                                {lang.label}
+                                                {currentLang === lang.code && <div className="w-2 h-2 rounded-full bg-emerald-500"></div>}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </React.Fragment>
+                            )}
+                        </div>
+
+                        <button onClick={onOpenSettings} className={`p-2 rounded-full transition-colors ${isOnline ? 'bg-emerald-700 hover:bg-emerald-600' : 'bg-red-600 hover:bg-red-500 animate-pulse'}`}>
+                            <Settings size={24} />
+                        </button>
+                    </div>
+                </header>
+            );
+        };
+
+        const AudioWave = ({ isActive, color = "bg-emerald-500" }) => {
+            if (!isActive) return <div className="h-8 flex items-center justify-center text-stone-400 text-sm">...</div>;
+            return (
+                <div className="flex items-center justify-center gap-1 h-8">
+                    {[...Array(8)].map((_, i) => (
+                        <div key={i} className={`w-2 rounded-full ${color} animate-pulse`} style={{ height: `${Math.random() * 100}%`, animationDuration: `${0.3 + Math.random() * 0.4}s` }}></div>
+                    ))}
+                </div>
+            );
+        };
+
+        // --- 養生處方籤 Modal ---
+        const HealthCardModal = ({ data, onClose, lang }) => {
+            if (!data) return null;
+
+            return (
+                <div className="absolute inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm animate-in fade-in duration-300">
+                    <div className="bg-[#fffbf0] w-full max-w-md rounded-3xl shadow-2xl overflow-hidden border-4 border-emerald-800 relative max-h-[90%] overflow-y-auto">
+                        <div className="bg-emerald-800 p-4 text-center relative">
+                            <h3 className="text-2xl font-bold text-emerald-100 tracking-widest flex items-center justify-center gap-2">
+                                <Sparkles className="text-yellow-400" size={24} />
+                                {lang === 'en-US' ? 'Health Prescription' : '今日養生處方籤'}
+                                <Sparkles className="text-yellow-400" size={24} />
+                            </h3>
+                            <button onClick={onClose} className="absolute right-4 top-1/2 -translate-y-1/2 text-emerald-200 hover:text-white">
+                                <X size={32} />
+                            </button>
+                        </div>
+
+                        <div className="p-6 space-y-6">
+                            <div className="text-center">
+                                <p className="text-stone-500 text-sm font-bold uppercase tracking-wider mb-2">
+                                    {lang === 'en-US' ? 'Diagnosis Summary' : '症狀摘要'}
+                                </p>
+                                <h4 className="text-3xl font-black text-stone-800 border-b-2 border-emerald-100 pb-4 inline-block px-4 leading-tight">
+                                    {data.syndrome}
+                                </h4>
+                            </div>
+
+                            <div className="bg-emerald-50 rounded-2xl p-5 border border-emerald-100">
+                                <div className="flex items-center gap-2 mb-3 text-emerald-800 font-bold text-xl">
+                                    <Utensils size={24} />
+                                    {lang === 'en-US' ? 'Recommended Dish' : '推薦食療'}
+                                </div>
+                                <p className="text-2xl font-bold text-stone-800 mb-3">{data.recipe_name}</p>
+                                <div className="text-lg text-stone-700 space-y-2">
+                                    <p><span className="font-bold text-emerald-700">{lang === 'en-US' ? 'Ingredients: ' : '食材：'}</span>{data.ingredients}</p>
+                                    <p><span className="font-bold text-emerald-700">{lang === 'en-US' ? 'Steps: ' : '做法：'}</span>{data.steps}</p>
+                                </div>
+                            </div>
+
+                            <div className="bg-orange-50 rounded-2xl p-5 border border-orange-100">
+                                <div className="flex items-center gap-2 mb-3 text-orange-800 font-bold text-xl">
+                                    <Moon size={24} />
+                                    {lang === 'en-US' ? 'Lifestyle Tip' : '生活叮嚀'}
+                                </div>
+                                <p className="text-xl text-stone-800 font-medium leading-relaxed">
+                                    {data.lifestyle_tip}
+                                </p>
+                            </div>
+                        </div>
+
+                        <div className="bg-[#fcf8e8] p-4 text-center text-sm text-stone-400 border-t border-emerald-100">
+                            Generated by AI TCM Consultant
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // --- Main App Component ---
+        const App = () => {
+            const [status, setStatus] = useState('idle'); 
+            const [currentLang, setCurrentLang] = useState('zh-TW'); 
+            const [conversation, setConversation] = useState([]);
+            const [currentText, setCurrentText] = useState('');
+            const [browserSupport, setBrowserSupport] = useState(true);
+            const [isIOS, setIsIOS] = useState(false);
+            
+            const [showSettings, setShowSettings] = useState(false);
+            const [apiKey, setApiKey] = useState(''); 
+            const [isOnline, setIsOnline] = useState(false); 
+            const [errorMsg, setErrorMsg] = useState('');
+
+            const [showKeyboard, setShowKeyboard] = useState(false);
+            const [inputText, setInputText] = useState('');
+            const [healthCardData, setHealthCardData] = useState(null);
+            const [isGeneratingCard, setIsGeneratingCard] = useState(false);
+            const [availableVoices, setAvailableVoices] = useState([]);
+
+            const apiKeyRef = useRef('');
+            const recognitionRef = useRef(null);
+            const synthRef = useRef(null);
+            const chatEndRef = useRef(null);
+            
+            // 核心修正：單一音訊播放元件 Ref
+            const audioPlayerRef = useRef(null);
+
+            useEffect(() => {
+                const speechSupported = 'webkitSpeechRecognition' in window || 'SpeechRecognition' in window;
+                if (!speechSupported) {
+                    setBrowserSupport(false);
+                }
+                
+                const userAgent = window.navigator.userAgent.toLowerCase();
+                const isIphoneIpad = /iphone|ipad|ipod/.test(userAgent);
+                setIsIOS(isIphoneIpad);
+
+                const storedKey = localStorage.getItem('gemini_api_key');
+                if (storedKey) {
+                    setApiKey(storedKey);
+                    apiKeyRef.current = storedKey;
+                    setIsOnline(true);
+                } else {
+                    setShowSettings(true);
+                }
+            }, []);
+
+            useEffect(() => {
+                apiKeyRef.current = apiKey;
+                if (apiKey && apiKey.length > 20) {
+                    setIsOnline(true);
+                    localStorage.setItem('gemini_api_key', apiKey); 
+                    setErrorMsg('');
+                } else {
+                    setIsOnline(false);
+                }
+            }, [apiKey]);
+
+            const initRecognition = () => {
+                if (!browserSupport) return;
+                if (recognitionRef.current) {
+                    try { recognitionRef.current.abort(); } catch(e) {}
+                }
+
+                const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+                const recognition = new SpeechRecognition();
+                
+                recognition.continuous = false;
+                recognition.interimResults = false;
+                recognition.lang = LANGUAGES[currentLang].code; 
+
+                recognition.onstart = () => {
+                    setStatus('listening');
+                    setErrorMsg('');
+                };
+                
+                recognition.onresult = (event) => {
+                    const transcript = event.results[0][0].transcript;
+                    handleUserVoice(transcript);
+                };
+
+                recognition.onerror = (event) => {
+                    console.error('語音識別錯誤:', event.error);
+                    setStatus('idle');
+                    
+                    if (event.error === 'not-allowed') {
+                        setErrorMsg('麥克風權限被拒絕，請改用打字輸入。');
+                        setShowKeyboard(true); 
+                    } else if (event.error === 'service-not-allowed') {
+                        setErrorMsg('此設備不支援語音辨識，請使用下方鍵盤打字。');
+                        setShowKeyboard(true); 
+                    } else if (event.error === 'network') {
+                        setErrorMsg('網路不穩，請改用打字。');
+                    } else if (event.error !== 'no-speech') {
+                        setErrorMsg(`語音異常 (${event.error})，請重試或切換鍵盤。`);
+                    }
+                };
+
+                recognition.onend = () => {
+                    if (status === 'listening') {
+                        setStatus('idle');
+                    }
+                };
+
+                recognitionRef.current = recognition;
+            };
+
+            useEffect(() => {
+                initRecognition();
+                return () => {
+                    if (recognitionRef.current) recognitionRef.current.abort();
+                }
+            }, [currentLang, browserSupport]); 
+
+            useEffect(() => {
+                synthRef.current = window.speechSynthesis;
+                const loadVoices = () => {
+                    const voices = synthRef.current.getVoices();
+                    if (voices.length > 0) {
+                        setAvailableVoices(voices);
+                    }
+                };
+                loadVoices();
+                if (window.speechSynthesis.onvoiceschanged !== undefined) {
+                    window.speechSynthesis.onvoiceschanged = loadVoices;
+                }
+                return () => {
+                    if (synthRef.current) synthRef.current.cancel();
+                };
+            }, []);
+
+            const handleUserVoice = async (text) => {
+                addMessage('user', text);
+                setStatus('processing');
+                setErrorMsg('');
+
+                const currentKey = apiKeyRef.current;
+                if (!currentKey) {
+                    setStatus('idle');
+                    const msg = currentLang === 'en-US' ? "Please set your API Key first." : "請先在設定中輸入 API Key 才能連線。";
+                    addMessage('system', msg);
+                    setShowSettings(true); 
+                    speakResponseFallback(msg); 
+                    return;
+                }
+
+                try {
+                    const responseText = await callGeminiAPI(text, currentLang, currentKey);
+                    
+                    setStatus('generating_audio');
+                    speakResponse(responseText);
+                } catch (error) {
+                    console.error("API Error:", error);
+                    setStatus('idle');
+                    let errorResponse = "雲端連線不穩定，無法取得醫生建議。";
+                    if (error.message === "MISSING_API_KEY") errorResponse = "請輸入金鑰。";
+                    addMessage('system', `系統錯誤: ${errorResponse}`);
+                    speakResponseFallback(errorResponse); 
+                }
+            };
+
+            const handleTextSubmit = (e) => {
+                e.preventDefault();
+                if (!inputText.trim()) return;
+                const text = inputText;
+                setInputText('');
+                
+                // Text input logic needs to manually trigger the audio player warmup as well
+                if (audioPlayerRef.current) {
+                    audioPlayerRef.current.src = SILENT_AUDIO;
+                    audioPlayerRef.current.play().catch(e => console.log("Text submit warmup failed", e));
+                }
+                
+                handleUserVoice(text);
+            };
+
+            const handleGenerateHealthCard = async () => {
+                if (conversation.length === 0) return;
+                const currentKey = apiKeyRef.current;
+                if (!currentKey) return setShowSettings(true);
+
+                setIsGeneratingCard(true);
+                try {
+                    const data = await generateHealthCardAPI(conversation, currentLang, currentKey);
+                    setHealthCardData(data);
+                } catch (e) {
+                    setErrorMsg("生成養生帖失敗，請稍後再試。");
+                } finally {
+                    setIsGeneratingCard(false);
+                }
+            };
+
+            const speakResponse = async (text) => {
+                const currentKey = apiKeyRef.current;
+
+                try {
+                    const audioBlob = await generateSpeechAPI(text, currentLang, currentKey);
+                    
+                    if (audioBlob) {
+                        setStatus('speaking');
+                        
+                        let i = 0;
+                        setCurrentText('');
+                        const typeWriter = setInterval(() => {
+                            setCurrentText(text.substring(0, i + 1));
+                            i++;
+                            if (i > text.length) clearInterval(typeWriter);
+                        }, 100);
+
+                        // 核心修正：將 Blob 轉為 URL 並賦予已在播放的 audio 元素
+                        const audioUrl = URL.createObjectURL(audioBlob);
+                        
+                        if (audioPlayerRef.current) {
+                            // 這裡很重要：不要先 pause，直接換 src
+                            audioPlayerRef.current.src = audioUrl;
+                            
+                            // 監聽播放結束
+                            audioPlayerRef.current.onended = () => {
+                                setStatus('idle');
+                                addMessage('expert', text);
+                                setCurrentText('');
+                                URL.revokeObjectURL(audioUrl); // 清理記憶體
+                            };
+                            
+                            await audioPlayerRef.current.play();
+                            return; 
+                        }
+                    }
+                } catch (e) {
+                    console.warn("Cloud TTS failed, using fallback:", e);
+                }
+
+                // Fallback to Browser TTS
+                speakResponseFallback(text);
+            };
+
+            const speakResponseFallback = (text) => {
+                setStatus('speaking');
+                
+                let i = 0;
+                setCurrentText('');
+                const typeWriter = setInterval(() => {
+                    setCurrentText(text.substring(0, i + 1));
+                    i++;
+                    if (i > text.length) clearInterval(typeWriter);
+                }, 100);
+
+                // iOS Speech Synthesis Fix: assign to window
+                if (synthRef.current) {
+                    synthRef.current.cancel();
+                    const utterance = new SpeechSynthesisUtterance(text);
+                    utterance.lang = LANGUAGES[currentLang].voiceCode; 
+                    utterance.rate = currentLang === 'en-US' ? 0.9 : 0.95; 
+                    utterance.pitch = 1;
+                    utterance.volume = 1;
+
+                    utterance.onend = () => {
+                        setStatus('idle');
+                        addMessage('expert', text);
+                        setCurrentText('');
+                    };
+                    
+                    // 防止 iOS 垃圾回收機制殺掉語音
+                    window.currentUtterance = utterance;
+
+                    let targetVoice = null;
+                    if (currentLang === 'zh-TW') {
+                        targetVoice = availableVoices.find(v => 
+                            (v.name.includes("Meijia") || v.name.includes("Sin-ji") || v.name.includes("Taipei")) && v.lang.includes("zh")
+                        );
+                        if (!targetVoice) targetVoice = availableVoices.find(v => v.lang === "zh-TW");
+                    } else if (currentLang === 'en-US') {
+                        targetVoice = availableVoices.find(v => v.lang === "en-US" && !v.name.includes("Fred"));
+                    }
+
+                    if (targetVoice) utterance.voice = targetVoice;
+                    synthRef.current.speak(utterance);
+                } else {
+                    setTimeout(() => {
+                        setStatus('idle');
+                        addMessage('expert', text);
+                        setCurrentText('');
+                    }, text.length * 150 + 1000);
+                }
+            };
+
+            const startListening = () => {
+                if (status !== 'idle') return;
+
+                // 核心關鍵：按鈕點擊當下，立刻播放無聲 MP3 佔坑
+                if (audioPlayerRef.current) {
+                    audioPlayerRef.current.src = SILENT_AUDIO;
+                    // 使用 catch 忽略還沒載入完成的錯誤，只要觸發播放意圖即可
+                    audioPlayerRef.current.play().catch(e => console.log("Silent warmup", e));
+                }
+
+                if (synthRef.current) {
+                    synthRef.current.cancel(); 
+                }
+
+                if (!recognitionRef.current) initRecognition();
+
+                if (recognitionRef.current) {
+                    try {
+                        recognitionRef.current.start();
+                    } catch (e) {
+                        console.error("Start Error:", e);
+                        setStatus('idle');
+                        initRecognition(); 
+                        setTimeout(() => {
+                             try { recognitionRef.current.start(); } catch(e2){}
+                        }, 100);
+                    }
+                }
+            };
+
+            const addMessage = (role, text) => {
+                setConversation(prev => [...prev, { role, text, timestamp: new Date() }]);
+            };
+
+            useEffect(() => {
+                chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+            }, [conversation, currentText]);
+
+            if (!browserSupport) return (
+                <div className="min-h-screen bg-gray-200 flex items-center justify-center p-4">
+                    <div className="bg-white p-8 rounded-2xl shadow-xl text-center max-w-sm">
+                        <AlertCircle className="w-16 h-16 text-red-500 mx-auto mb-4" />
+                        <h2 className="text-xl font-bold mb-2">瀏覽器不支援</h2>
+                        <p className="text-stone-600 mb-4">您的瀏覽器不支援語音功能。</p>
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="min-h-screen bg-gray-200 flex items-center justify-center p-4 font-sans text-stone-800">
+                    
+                    <div className="w-full max-w-[480px] bg-stone-50 h-[90vh] max-h-[900px] min-h-[600px] rounded-[36px] shadow-2xl overflow-hidden flex flex-col relative border-[8px] border-stone-800 ring-4 ring-stone-300">
+                        
+                        <div className="absolute top-0 left-1/2 -translate-x-1/2 w-1/3 h-6 bg-stone-800 rounded-b-xl z-30"></div>
+
+                        {/* 隱藏的音訊播放器，作為所有聲音的輸出管道 */}
+                        <audio ref={audioPlayerRef} className="hidden" playsInline></audio>
+
+                        <Header 
+                            onOpenSettings={() => setShowSettings(true)} 
+                            isOnline={isOnline} 
+                            currentLang={currentLang}
+                            onChangeLang={(code) => {
+                                setCurrentLang(code);
+                                setConversation([]);
+                            }}
+                        />
+
+                        {/* 設定 Modal */}
+                        {showSettings && (
+                            <div className="absolute inset-0 bg-black/60 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+                                <div className="bg-white rounded-xl shadow-2xl p-6 w-full max-w-xs animate-in fade-in zoom-in duration-200">
+                                    <div className="flex justify-between items-center mb-4 border-b pb-2">
+                                        <h3 className="text-xl font-bold flex items-center gap-2 text-emerald-800"><Settings size={20}/> 系統設定</h3>
+                                        <button onClick={() => isOnline && setShowSettings(false)} className={`${isOnline ? 'text-stone-400 hover:text-stone-600' : 'text-stone-200 cursor-not-allowed'}`}>
+                                            <X size={24}/>
+                                        </button>
+                                    </div>
+                                    <div className="space-y-4">
+                                        <div className="bg-orange-50 p-3 rounded-lg border border-orange-100 flex gap-2">
+                                            <KeyRound className="text-orange-500 shrink-0" size={20}/>
+                                            <p className="text-sm text-orange-700 leading-tight font-bold">
+                                                請輸入有效的 Gemini API Key 以啟用真實 AI 諮詢服務。
+                                            </p>
+                                        </div>
+                                        <input 
+                                            type="password" 
+                                            value={apiKey}
+                                            onChange={(e) => setApiKey(e.target.value)}
+                                            placeholder="Paste API Key"
+                                            className="w-full p-3 border border-stone-300 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none font-mono text-sm shadow-inner"
+                                        />
+                                        <button 
+                                            onClick={() => { if(apiKey) setShowSettings(false); }}
+                                            disabled={!apiKey}
+                                            className={`w-full py-3 rounded-lg font-bold transition-colors shadow-md text-base ${apiKey ? 'bg-emerald-600 text-white hover:bg-emerald-700' : 'bg-stone-300 text-stone-500 cursor-not-allowed'}`}
+                                        >
+                                            {apiKey ? "確認並連線" : "請輸入 Key"}
+                                        </button>
+
+                                        <div className="text-center pt-2 border-t border-stone-100">
+                                            <p className="text-xs text-stone-500 mb-1">還沒有 API Key 嗎？</p>
+                                            <a 
+                                                href="https://aistudio.google.com/app/apikey" 
+                                                target="_blank" 
+                                                rel="noopener noreferrer"
+                                                className="inline-flex items-center gap-1 text-xs text-emerald-600 font-bold hover:underline hover:text-emerald-700 transition-colors"
+                                            >
+                                                點此免費獲取 Google Gemini Key <ExternalLink size={10} />
+                                            </a>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        <HealthCardModal 
+                            data={healthCardData} 
+                            onClose={() => setHealthCardData(null)} 
+                            lang={currentLang}
+                        />
+
+                        <main className="flex-1 flex flex-col w-full p-4 gap-2 overflow-hidden">
+                            {isIOS && window.location.protocol === 'file:' && (
+                                <div className="bg-orange-100 border-l-4 border-orange-500 text-orange-700 p-2 rounded shadow-sm flex items-center gap-2 text-xs mb-2" role="alert">
+                                    <AlertCircle size={16} className="shrink-0"/>
+                                    <p>iOS 限制：請將此檔案上傳至網站 (HTTPS) 才能使用麥克風。</p>
+                                </div>
+                            )}
+
+                            {errorMsg && (
+                                <div className="bg-red-100 border-l-4 border-red-500 text-red-700 p-2 rounded shadow-sm flex items-center gap-2 text-xs" role="alert">
+                                    <AlertCircle size={16} className="shrink-0"/>
+                                    <p>{errorMsg}</p>
+                                </div>
+                            )}
+
+                            <div className="bg-white rounded-2xl shadow-sm border border-stone-200 p-3 flex flex-col items-center relative overflow-hidden shrink-0">
+                                <div className="absolute top-0 left-0 w-full h-2 bg-gradient-to-r from-emerald-600 to-teal-500"></div>
+                                
+                                <div className={`relative w-20 h-20 mb-1 transition-transform duration-500 ${status === 'speaking' ? 'scale-105' : 'scale-100'}`}>
+                                    <div className={`absolute inset-0 rounded-full border-4 ${status === 'speaking' ? 'border-emerald-500 animate-pulse' : 'border-stone-200'} z-10 overflow-hidden`}>
+                                        <img 
+                                            src="https://i.postimg.cc/Y9NHgbfR/Gemini-Generated-Image-dn5aw3dn5aw3dn5a.png" 
+                                            alt="Dr. Tony Yang" 
+                                            className="w-full h-full object-cover"
+                                        />
+                                    </div>
+                                    {status === 'speaking' && (
+                                        <div className="absolute -inset-2 bg-emerald-100 rounded-full z-0 animate-ping opacity-75"></div>
+                                    )}
+                                </div>
+                                
+                                <h2 className="text-xl font-bold text-stone-800">
+                                    {currentLang === 'en-US' ? 'AI TCM Consultant' : currentLang === 'ja-JP' ? 'AI 漢方コンサルタント' : 'AI 中醫諮詢師'}
+                                </h2>
+                                <p className="text-stone-500 mb-1 text-xs">
+                                    {currentLang === 'en-US' ? 'Real-time AI Diagnosis' : currentLang === 'ja-JP' ? 'リアルタイムAI診断' : '即時 AI 辨證分析'}
+                                </p>
+                                
+                                <div className="h-6 flex items-center justify-center w-full">
+                                    {status === 'idle' && <span className="text-stone-400 text-sm font-medium">{currentLang === 'en-US' ? 'Ready to listen...' : currentLang === 'ja-JP' ? 'お話しください' : '準備好聆聽您的聲音'}</span>}
+                                    {status === 'listening' && <span className="text-orange-600 font-bold text-lg animate-pulse flex items-center gap-2"><Mic className="w-5 h-5"/> {currentLang === 'en-US' ? 'Listening...' : currentLang === 'ja-JP' ? '聞いています...' : '正在聽...'}</span>}
+                                    {status === 'processing' && <span className="text-blue-600 font-bold text-lg flex items-center gap-2"><Cpu className="w-5 h-5 animate-spin"/> {currentLang === 'en-US' ? "Thinking..." : "思考中..."}</span>}
+                                    {status === 'generating_audio' && <span className="text-purple-600 font-bold text-lg flex items-center gap-2"><Sparkles className="w-5 h-5 animate-spin"/> {currentLang === 'en-US' ? "Generating Voice..." : "正在生成語音..."}</span>}
+                                    {status === 'speaking' && <span className="text-emerald-600 font-bold text-lg flex items-center gap-2"><Volume2 className="w-5 h-5"/> {currentLang === 'en-US' ? 'Speaking...' : currentLang === 'ja-JP' ? '話しています...' : '正在說...'}</span>}
+                                </div>
+
+                                <div className="w-full mt-1 bg-stone-50 rounded-lg h-8 flex items-center justify-center overflow-hidden">
+                                    {status === 'listening' && <AudioWave isActive={true} color="bg-orange-400" />}
+                                    {(status === 'speaking' || status === 'generating_audio') && <AudioWave isActive={true} color={status === 'generating_audio' ? 'bg-purple-400' : 'bg-emerald-500'} />}
+                                    {status === 'processing' && (
+                                        <div className="flex gap-2 items-center justify-center w-full h-full">
+                                            <div className="w-2 h-2 bg-blue-400 rounded-full animate-bounce"></div>
+                                            <div className="w-2 h-2 bg-blue-400 rounded-full animate-bounce delay-75"></div>
+                                            <div className="w-2 h-2 bg-blue-400 rounded-full animate-bounce delay-150"></div>
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+
+                            <div className="flex-1 bg-white rounded-2xl shadow-inner border border-stone-200 p-4 overflow-y-auto custom-scrollbar">
+                                {conversation.length === 0 && (
+                                    <div className="text-center text-stone-400 mt-8">
+                                        <p className="text-lg font-medium">
+                                            {currentLang === 'en-US' ? 'No conversation yet' : currentLang === 'ja-JP' ? '会話はまだありません' : '尚無對話記錄'}
+                                        </p>
+                                        <p className="text-sm mt-2 text-stone-300">
+                                            Real-time Data Only
+                                        </p>
+                                    </div>
+                                )}
+                                
+                                {conversation.map((msg, idx) => (
+                                    <div key={idx} className={`mb-6 flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                                        <div className={`max-w-[90%] p-4 rounded-2xl text-lg leading-relaxed shadow-sm ${
+                                            msg.role === 'user' 
+                                            ? 'bg-orange-100 text-orange-900 rounded-tr-none' 
+                                            : msg.role === 'system'
+                                            ? 'bg-red-50 text-red-700 text-base border border-red-200'
+                                            : 'bg-emerald-50 text-emerald-900 rounded-tl-none border border-emerald-100'
+                                        }`}>
+                                            {msg.text}
+                                        </div>
+                                    </div>
+                                ))}
+
+                                {status === 'speaking' && currentText && (
+                                    <div className="mb-6 flex justify-start">
+                                        <div className="max-w-[90%] p-4 rounded-2xl text-lg leading-relaxed bg-emerald-50 text-emerald-900 rounded-tl-none border border-emerald-100 shadow-sm">
+                                            {currentText}
+                                            <span className="inline-block w-2 h-5 ml-1 align-middle bg-emerald-600 animate-pulse"></span>
+                                        </div>
+                                    </div>
+                                )}
+                                <div ref={chatEndRef} />
+                            </div>
+                        </main>
+
+                        <footer className="bg-white p-4 pb-6 border-t border-stone-200 shadow-[0_-4px_6px_-1px_rgba(0,0,0,0.1)]">
+                            <div className="w-full flex flex-col items-center gap-3">
+                                <p className="text-stone-500 text-base font-medium">
+                                    {status === 'idle' 
+                                        ? (currentLang === 'en-US' ? (showKeyboard ? 'Type your symptoms...' : 'Tap mic to speak') 
+                                            : currentLang === 'ja-JP' ? (showKeyboard ? '症状を入力...' : 'マイクをタップ') 
+                                            : (showKeyboard ? '請輸入您的症狀...' : '請按下麥克風開始說話'))
+                                        : status === 'listening' 
+                                        ? '...'
+                                        : '...'
+                                    }
+                                </p>
+
+                                <div className="flex items-center gap-4 justify-center w-full relative">
+                                    
+                                    {/* 養生帖按鈕 (左側) */}
+                                    {conversation.length > 0 && isOnline && (
+                                        <button 
+                                            onClick={handleGenerateHealthCard}
+                                            disabled={isGeneratingCard}
+                                            className="w-14 h-14 rounded-full bg-emerald-100 text-emerald-700 flex flex-col items-center justify-center shadow-md active:scale-95 transition-all border border-emerald-200 hover:bg-emerald-200 absolute left-2 top-1/2 -translate-y-1/2"
+                                        >
+                                            {isGeneratingCard ? <Sparkles className="animate-spin" size={20}/> : <FileText size={20}/>}
+                                            <span className="text-[10px] font-bold mt-0.5">養生帖</span>
+                                        </button>
+                                    )}
+
+                                    {/* 中央控制區：麥克風 或 輸入框 */}
+                                    {showKeyboard ? (
+                                        <form onSubmit={handleTextSubmit} className="flex items-center gap-2 w-full max-w-[260px] mx-auto transition-all animate-in fade-in slide-in-from-bottom-2">
+                                            <input 
+                                                type="text" 
+                                                value={inputText}
+                                                onChange={(e) => setInputText(e.target.value)}
+                                                placeholder={currentLang === 'en-US' ? "Type here..." : "請在此輸入..."}
+                                                className="flex-1 p-3 rounded-full border border-stone-300 focus:outline-none focus:ring-2 focus:ring-emerald-500 shadow-inner text-lg"
+                                            />
+                                            <button 
+                                                type="submit"
+                                                disabled={!inputText.trim() || status === 'processing'}
+                                                className="p-3 bg-emerald-600 text-white rounded-full hover:bg-emerald-700 disabled:bg-stone-300 shadow-md active:scale-95 transition-all"
+                                            >
+                                                <Send size={24} />
+                                            </button>
+                                        </form>
+                                    ) : (
+                                        <button 
+                                            onClick={startListening}
+                                            disabled={status !== 'idle' || !isOnline}
+                                            className={`
+                                                w-24 h-24 rounded-full flex items-center justify-center shadow-lg transform transition-all duration-200 mx-auto
+                                                ${status === 'idle' && isOnline
+                                                    ? 'bg-gradient-to-b from-orange-400 to-orange-500 text-white hover:scale-105 active:scale-95 shadow-orange-200' 
+                                                    : 'bg-stone-200 text-stone-400 cursor-not-allowed'}
+                                            `}
+                                        >
+                                            {status === 'idle' ? <Mic size={48} /> : <Activity size={48} className="animate-pulse" />}
+                                        </button>
+                                    )}
+
+                                    {/* 鍵盤切換按鈕 (右側) */}
+                                    <button 
+                                        onClick={() => setShowKeyboard(!showKeyboard)}
+                                        className={`w-10 h-10 rounded-full flex items-center justify-center shadow-sm border border-stone-200 absolute right-2 top-1/2 -translate-y-1/2 transition-colors ${showKeyboard ? 'bg-emerald-100 text-emerald-700' : 'bg-white text-stone-500 hover:bg-stone-50'}`}
+                                    >
+                                        {showKeyboard ? <Mic size={20} /> : <Keyboard size={20} />}
+                                    </button>
+                                </div>
+                            </div>
+                        </footer>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
